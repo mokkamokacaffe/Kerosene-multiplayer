@@ -22,6 +22,8 @@ use crate::model;
 use crate::net;
 use crate::proto::{Gun, Ride, Shot, World};
 use crate::share::{Local, Peer, Shared, Status};
+#[cfg(feature = "offline-diagnostics")]
+use crate::diagnostics::{self, Profiler};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -4354,12 +4356,17 @@ unsafe fn boot(module: Module) {
     }
     let hook = HOOK.get().expect("set above");
     let cfg = load_config(module);
+    #[cfg(feature = "offline-diagnostics")]
+    let cfg = diagnostics::offline(cfg);
     HUD.store(cfg.hud, Ordering::Relaxed);
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
+    #[cfg(not(feature = "offline-diagnostics"))]
     log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    #[cfg(feature = "offline-diagnostics")]
+    log_line(hook, "MULTI DIAG offline v1: no lobby, audio or presence workers; times in microseconds");
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
         && let Some((settings, _)) = config_files(module)
@@ -4401,40 +4408,48 @@ unsafe fn boot(module: Module) {
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
-    shared.voice.configure(&cfg);
-    let audio = shared.clone();
-    let _ = std::thread::Builder::new().name("multi-voice".into()).stack_size(8 * 1024 * 1024)
-        .spawn(move || crate::voice::run(audio));
-    let presence = shared.clone();
-    let switches = live.clone();
-    let _ = std::thread::Builder::new().name("multi-discord".into()).spawn(move || {
-        crate::discord::run(|| {
-            let state = presence.status();
-            (state.enabled && state.connected && switches.config().discord_rpc).then(|| crate::discord::Lobby {
-                host: state.role == "host",
-                public: !state.room.is_empty(),
-                count: state.players.len().max(presence.peers().len() + 1),
+    if !cfg!(feature = "offline-diagnostics") {
+        shared.voice.configure(&cfg);
+        let audio = shared.clone();
+        let _ = std::thread::Builder::new().name("multi-voice".into()).stack_size(8 * 1024 * 1024)
+            .spawn(move || crate::voice::run(audio));
+        let presence = shared.clone();
+        let switches = live.clone();
+        let _ = std::thread::Builder::new().name("multi-discord".into()).spawn(move || {
+            crate::discord::run(|| {
+                let state = presence.status();
+                (state.enabled && state.connected && switches.config().discord_rpc).then(|| crate::discord::Lobby {
+                    host: state.role == "host",
+                    public: !state.room.is_empty(),
+                    count: state.players.len().max(presence.peers().len() + 1),
+                })
             })
-        })
-    });
+        });
+    }
     let published = Arc::clone(&live);
     let watched = Arc::clone(&shared);
     let _ = std::thread::Builder::new()
         .name("multi-live".into())
         .spawn(move || loop {
-            if published.reload() {
-                watched.voice.configure(&published.config());
+            #[cfg(feature = "offline-diagnostics")]
+            diagnostics::file_cycle(&published, &watched);
+            #[cfg(not(feature = "offline-diagnostics"))]
+            {
+                if published.reload() {
+                    watched.voice.configure(&published.config());
+                }
+                published.publish(&watched.status(), watched.peers().len());
             }
-            published.publish(&watched.status(), watched.peers().len());
             std::thread::sleep(Duration::from_millis(1000));
         });
 
-    let _ = std::thread::Builder::new()
-        .name("multi-net".into())
-        .spawn(move || net::run(shared, live, log));
-
-    if let Some(register) = hook.keyboard_register {
-        unsafe { register(on_key) };
+    if !cfg!(feature = "offline-diagnostics") {
+        let _ = std::thread::Builder::new()
+            .name("multi-net".into())
+            .spawn(move || net::run(shared, live, log));
+        if let Some(register) = hook.keyboard_register {
+            unsafe { register(on_key) };
+        }
     }
     unsafe { (hook.script_register)(module, script_main) };
 }
@@ -4503,6 +4518,23 @@ impl Load {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Section {
+    Player,
+    Appearance,
+    Equipment,
+}
+
+// In a normal build the reads below are unconditional, without clocks or switches.
+#[cfg(not(feature = "offline-diagnostics"))]
+struct Profiler;
+#[cfg(not(feature = "offline-diagnostics"))]
+impl Profiler {
+    fn measure<T>(&mut self, _: Section, read: impl FnOnce() -> T) -> T {
+        read()
+    }
+}
+
 /// The script fiber: never returns, gives the frame back every pass.
 unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
@@ -4527,14 +4559,26 @@ unsafe extern "system" fn script_main() {
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
     let mut load = Load::new(Instant::now());
+    #[cfg(feature = "offline-diagnostics")]
+    let mut probe = Profiler::new(Instant::now());
+    #[cfg(not(feature = "offline-diagnostics"))]
+    let mut probe = Profiler;
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.25);
         last = now;
+        #[cfg(feature = "offline-diagnostics")]
+        if !probe.begin(now, |line| log_line(hook, line)) {
+            // Stay schedulable so the next menu selection can resume sampling.
+            probe.finish(now, |line| log_line(hook, line));
+            unsafe { (hook.script_wait)(0) };
+            continue;
+        }
         unsafe {
             tick(
                 hook,
+                &mut probe,
                 shared,
                 &cfg,
                 &mut models,
@@ -4564,6 +4608,8 @@ unsafe extern "system" fn script_main() {
         {
             log_line(hook, &line);
         }
+        #[cfg(feature = "offline-diagnostics")]
+        probe.finish(now, |line| log_line(hook, line));
         unsafe { (hook.script_wait)(0) };
     }
 }
@@ -4624,6 +4670,7 @@ unsafe fn solo_report(
 #[allow(clippy::too_many_arguments)]
 unsafe fn tick(
     hook: &Hook,
+    probe: &mut Profiler,
     shared: &Shared,
     cfg: &Config,
     models: &mut Models,
@@ -4645,31 +4692,25 @@ unsafe fn tick(
     let mut local_car = None;
     let mut occupied = None;
     if ped.valid() {
-        let p = unsafe { coords(hook, ped) };
-        let h = unsafe { heading(hook, ped) };
-        let hp = unsafe { health(hook, ped) };
-        let dead = unsafe { dead_or_dying(hook, ped) };
-        occupied = unsafe { vehicle_in(hook, ped) };
-        local_car = occupied.and_then(|car| {
-            unsafe { ride_of(hook, car, puppets) }.map(|ride| (ride, car))
+        // Retain the ped handle for the other two samples when player reads are paused.
+        let player = probe.measure(Section::Player, || unsafe {
+            Some((coords(hook, ped), heading(hook, ped), health(hook, ped), dead_or_dying(hook, ped)))
+        });
+        (occupied, local_car, gun) = probe.measure(Section::Equipment, || unsafe {
+            let car = vehicle_in(hook, ped);
+            let ride = car.and_then(|car| ride_of(hook, car, puppets).map(|ride| (ride, car)));
+            (car, ride, gun_of(hook, ped))
         });
         let vehicle = local_car.map(|(ride, _)| ride);
-        gun = unsafe { gun_of(hook, ped) };
-        if vehicle.is_none() && !dead {
-            on_foot = Some((p, h));
-        }
-        shared.set_local(Some(Local {
-            p,
-            h,
-            hp,
-            alive: !dead && hp > 0,
-            at: now,
-            look: unsafe { wardrobe.capture(hook, ped, now) },
-            vehicle,
-            gun,
+        let look = probe.measure(Section::Appearance, || unsafe { wardrobe.capture(hook, ped, now) });
+        shared.set_local(player.map(|(p, h, hp, dead)| {
+            if vehicle.is_none() && !dead {
+                on_foot = Some((p, h));
+            }
+            Local { p, h, hp, alive: !dead && hp > 0, at: now, look, vehicle, gun }
         }));
         // What this game has: the host sends it, the clients copy it.
-        shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
+        shared.set_local_world(probe.measure(Section::Player, || Some(unsafe { world_of(hook, ped) })));
     } else {
         shared.set_local(None);
         shared.set_local_world(None);
@@ -4694,7 +4735,8 @@ unsafe fn tick(
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, occupied, now) };
-    unsafe { neighbourhood.sweep(hook, shared, ped, &made, now) };
+    // Even offline, sweep checks the player's vehicle a second time.
+    probe.measure(Section::Equipment, || unsafe { neighbourhood.sweep(hook, shared, ped, &made, now) });
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);

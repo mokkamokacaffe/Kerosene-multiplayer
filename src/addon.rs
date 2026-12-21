@@ -461,6 +461,55 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     API.store(table as *mut ApiV1, Ordering::SeqCst);
     let context = ctx(api);
 
+    #[cfg(feature = "offline-diagnostics")]
+    return diagnostic_menu(api, context);
+    #[cfg(not(feature = "offline-diagnostics"))]
+    multiplayer_menu(api, context)
+}
+
+#[cfg(feature = "offline-diagnostics")]
+fn diagnostic_menu(api: &ApiV1, context: *mut c_void) -> i32 {
+    use crate::diagnostics::{self, Mode};
+
+    unsafe extern "C" fn choose(user: *mut c_void) {
+        if let Some(mode) = Mode::ALL.get(user as usize) {
+            diagnostics::select(*mode);
+            unsafe { notify(mode.label()) };
+        }
+    }
+
+    unsafe extern "C" fn active(_: *mut c_void, out: *mut c_char, capacity: u32) {
+        unsafe { put(out, capacity, diagnostics::selected().label()) };
+    }
+
+    // Actions are intentionally not persisted. Every startup begins in Control.
+    let page = unsafe { (api.menu_create)(context, c"Offline diagnostics".as_ptr()) };
+    if page == 0 {
+        return BAD_ARG;
+    }
+    unsafe {
+        let info = (api.add_info)(
+            context, page, c"Active test".as_ptr(),
+            c"Offline only. Choose a test, close the menu and repeat the same movement for 40 seconds.".as_ptr(),
+            active, core::ptr::null_mut(),
+        );
+        if info == 0 {
+            return BAD_ARG;
+        }
+        for (index, mode) in Mode::ALL.iter().enumerate() {
+            let row = (api.add_action)(
+                context, page, cstring(mode.label()).as_ptr(), cstring(mode.description()).as_ptr(),
+                choose, index as *mut c_void,
+            );
+            if row == 0 {
+                return BAD_ARG;
+            }
+        }
+    }
+    OK
+}
+
+fn multiplayer_menu(api: &ApiV1, context: *mut c_void) -> i32 {
     // The page: the same five things the overlay does, in Kerosene's menu.
     let page = unsafe { (api.menu_create)(context, c"Multiplayer".as_ptr()) };
     if page == 0 {

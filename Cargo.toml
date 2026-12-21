@@ -7,6 +7,10 @@ rust-version = "1.88"
 license = "CC-BY-NC-SA-4.0"
 publish = false
 
+[features]
+# Windows-only single-player profiling build. Never enabled in release packages.
+offline-diagnostics = []
+
 [lib]
 name = "kerosene_multi"
 # cdylib: the `.asi` ViceHook loads. rlib: the headless probe and the tests.

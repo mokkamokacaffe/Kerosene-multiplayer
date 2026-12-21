@@ -37,6 +37,8 @@ pub mod voice;
 mod addon;
 #[cfg(windows)]
 mod game;
+#[cfg(all(windows, feature = "offline-diagnostics"))]
+mod diagnostics;
 
 /// The version the nodes see in `hello`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

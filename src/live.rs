@@ -49,6 +49,10 @@ impl Live {
 
     /// Re-reads the file. `true` when it said something new.
     pub fn reload(&self) -> bool {
+        self.reload_with(std::convert::identity)
+    }
+
+    pub(crate) fn reload_with(&self, filter: impl FnOnce(Config) -> Config) -> bool {
         if self.settings.as_os_str().is_empty() {
             return false;
         }
@@ -64,7 +68,7 @@ impl Live {
             }
             *last = text.clone();
         }
-        let cfg = Config::parse(&text);
+        let cfg = filter(Config::parse(&text));
         if let Ok(mut slot) = self.cfg.lock() {
             *slot = cfg;
         }
