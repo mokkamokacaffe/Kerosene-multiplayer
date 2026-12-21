@@ -242,6 +242,16 @@ unsafe extern "C" fn on_toggle(_user: *mut c_void, value: i32) {
     }
 }
 
+#[cfg(feature = "appearance-profile")]
+unsafe extern "C" fn measure_outfit(_user: *mut c_void) {
+    let message = if crate::game::request_outfit_sample() {
+        "One outfit read queued. Timing goes to ViceHook.log."
+    } else {
+        "Wait for the previous read or leave the lobby first."
+    };
+    unsafe { notify(message) };
+}
+
 unsafe extern "C" fn on_chat(_user: *mut c_void, value: *const c_char) {
     let line = unsafe { text_of(value) };
     if let Some(api) = api()
@@ -517,6 +527,15 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
             core::ptr::null_mut(),
         )
     };
+
+    #[cfg(feature = "appearance-profile")]
+    unsafe {
+        (api.add_action)(
+            context, page, c"Profile outfit once".as_ptr(),
+            c"While disconnected, read your current outfit once. No change to clothing or lobby state.".as_ptr(),
+            measure_outfit, core::ptr::null_mut(),
+        );
+    }
 
     let _ = unsafe { (api.add_header)(context, page, c"Lobby actions".as_ptr()) };
     let _ = unsafe {

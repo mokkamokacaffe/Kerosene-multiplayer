@@ -177,6 +177,8 @@ impl Entity {
 }
 
 mod wardrobe;
+#[cfg(feature = "appearance-profile")]
+pub(crate) use wardrobe::profile::request_outfit_sample;
 
 mod id {
     pub const IS_MODEL_A_PED: u64 = 0x292E82253C0F6216;
@@ -4359,7 +4361,10 @@ unsafe fn boot(module: Module) {
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
+    #[cfg(not(feature = "appearance-profile"))]
     log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    #[cfg(feature = "appearance-profile")]
+    log_line(hook, "MULTI LOOK v1: session-aware wardrobe, per-read regions, timings in us");
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
         && let Some((settings, _)) = config_files(module)

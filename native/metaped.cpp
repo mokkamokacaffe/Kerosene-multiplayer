@@ -185,6 +185,19 @@ using RequestFn = void *(__fastcall *)(uint8_t *, const uint8_t *, uint32_t, con
                                        const Delegate *);
 uint64_t g_base = 0;
 bool g_faulted = false; // a fault switches it off for the session
+#ifdef KM_APPEARANCE_PROFILE
+// Numeric counters only. Rust takes a copy immediately after each local read
+// on this same script fiber, before the game yields.
+struct ReadTimings {
+    uint64_t frequency, resolve, walk, pack, queryTime, queries, hits;
+};
+static thread_local ReadTimings lastRead{};
+uint64_t ticks() {
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+#endif
 // Kerosene's MetaPed reader also reuses VirtualQuery results. Keep these
 // ranges on the stack for just one guarded component walk. Never reuse a
 // permission check across frames, game calls, characters or outfit changes.
@@ -216,9 +229,23 @@ bool readable(uint64_t p, size_t n, ReadRegions *seen = nullptr) {
         return false;
     MEMORY_BASIC_INFORMATION mi;
     for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000) {
-        if (seen && seen->contains(q))
+        if (seen && seen->contains(q)) {
+#ifdef KM_APPEARANCE_PROFILE
+            ++lastRead.hits;
+#endif
             continue;
-        if (!VirtualQuery(reinterpret_cast<void *>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
+        }
+#ifdef KM_APPEARANCE_PROFILE
+        const auto start = ticks();
+#endif
+        const auto ok = VirtualQuery(reinterpret_cast<void *>(q), &mi, sizeof(mi));
+#ifdef KM_APPEARANCE_PROFILE
+        if (seen) {
+            ++lastRead.queries;
+            lastRead.queryTime += ticks() - start;
+        }
+#endif
+        if (!ok || mi.State != MEM_COMMIT ||
             (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
             return false;
         if (seen)
@@ -367,7 +394,20 @@ int guardedRequest(const uint8_t *key) {
 bool hair(uint32_t c) { return find(std::begin(kHair), std::end(kHair), c) != nullptr; }
 } // namespace
 
+#ifdef KM_APPEARANCE_PROFILE
+extern "C" void km_last_read(ReadTimings *out) {
+    *out = lastRead;
+}
+#endif
+
 extern "C" int km_worn(uint64_t base, uint64_t a, uint64_t b, uint64_t *items, uint32_t *removable, int cap) {
+#ifdef KM_APPEARANCE_PROFILE
+    lastRead = {};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    lastRead.frequency = frequency.QuadPart;
+    const auto start = ticks();
+#endif
     __try {
         if (!supported(base))
             return -2;
@@ -379,7 +419,15 @@ extern "C" int km_worn(uint64_t base, uint64_t a, uint64_t b, uint64_t *items, u
         if (!meta)
             return -1;
         static Worn entries[kMaxComponents];
+#ifdef KM_APPEARANCE_PROFILE
+        const auto beforeWalk = ticks();
+        lastRead.resolve = beforeWalk - start;
+#endif
         const int n = guardedWorn(meta, entries, kMaxComponents);
+#ifdef KM_APPEARANCE_PROFILE
+        const auto beforePack = ticks();
+        lastRead.walk = beforePack - beforeWalk;
+#endif
         if (n <= 0)
             return -1;
         bool top = false, bottom = false, upper = false, lower = false;
@@ -410,6 +458,9 @@ extern "C" int km_worn(uint64_t base, uint64_t a, uint64_t b, uint64_t *items, u
             if (w.keyAt >= 0)
                 items[j] = w.key.lo;
         }
+#ifdef KM_APPEARANCE_PROFILE
+        lastRead.pack = ticks() - beforePack;
+#endif
         return len;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_faulted = true;

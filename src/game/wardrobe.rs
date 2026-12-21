@@ -2,6 +2,8 @@
 //! adapter. Model replication stays active if this build lacks wardrobe support.
 use super::{Duration, Entity, Hook, Instant, call, cell, create, id, log_line};
 use crate::appearance::{Appearance, LIMIT, Outfit};
+#[cfg(feature = "appearance-profile")]
+pub(crate) mod profile;
 
 unsafe extern "C" {
     fn km_worn(base: u64, a: u64, b: u64, items: *mut u64, removable: *mut u32, cap: i32) -> i32;
@@ -16,6 +18,8 @@ pub(super) struct Wardrobe {
     next: Instant,
     owner: Option<(Instant, Entity)>,
     look: Option<Appearance>,
+    #[cfg(feature = "appearance-profile")]
+    profile: profile::Counters,
 }
 
 impl Wardrobe {
@@ -38,6 +42,8 @@ impl Wardrobe {
             next: now,
             owner: None,
             look: None,
+            #[cfg(feature = "appearance-profile")]
+            profile: profile::Counters::default(),
         }
     }
 
@@ -94,14 +100,30 @@ impl Wardrobe {
         ped: Entity,
         now: Instant,
     ) -> Option<Appearance> {
-        if self.capture_due(joined, ped, now) {
+        let due = self.capture_due(joined, ped, now);
+        #[cfg(feature = "appearance-profile")]
+        let manual = self.profile.tick(hook, joined, ped.valid(), now);
+        #[cfg(not(feature = "appearance-profile"))]
+        let manual = false;
+        if due || manual {
+            #[cfg(feature = "appearance-profile")]
+            let start = Instant::now();
             let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) };
+            #[cfg(feature = "appearance-profile")]
+            let (after_model, adapter) = (Instant::now(), self.base != 0);
+            let mut fresh = None;
             if model != 0 {
-                let previous = self.look.filter(|l| l.model == model);
-                let outfit = unsafe { self.read(hook, ped) }
-                    .map(|(out, _)| out)
-                    .or_else(|| previous.and_then(|l| l.outfit));
-                self.look = Some(Appearance { model, outfit });
+                let outfit = unsafe { self.read(hook, ped) }.map(|(out, _)| out);
+                fresh = Some(Appearance { model, outfit });
+            }
+            #[cfg(feature = "appearance-profile")]
+            self.profile.record(hook, manual, fresh, start, after_model, adapter && model != 0);
+            // A manual read cannot enter the replicated appearance cache.
+            if due && let Some(mut current) = fresh {
+                if current.outfit.is_none() {
+                    current.outfit = self.look.filter(|l| l.model == model).and_then(|l| l.outfit);
+                }
+                self.look = Some(current);
             }
         }
         self.look
@@ -164,7 +186,11 @@ mod tests {
     use super::*;
 
     fn empty(now: Instant) -> Wardrobe {
-        Wardrobe { base: 0, next: now, owner: None, look: None }
+        Wardrobe {
+            base: 0, next: now, owner: None, look: None,
+            #[cfg(feature = "appearance-profile")]
+            profile: profile::Counters::default(),
+        }
     }
 
     #[test]

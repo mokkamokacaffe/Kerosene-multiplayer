@@ -83,8 +83,18 @@ int main() {
     Worn pieces[N]{};
     CHECK(guardedWorn(meta, pieces, N - 1) == -1);
     queries = 0;
+#ifdef KM_APPEARANCE_PROFILE
+    lastRead = {};
+#endif
     CHECK(guardedWorn(meta, pieces, N) == N);
     const unsigned firstRead = queries;
+#ifdef KM_APPEARANCE_PROFILE
+    ReadTimings stats{};
+    km_last_read(&stats);
+    CHECK(stats.queries == firstRead && stats.queries > 0);
+    CHECK(stats.hits > 0);
+    static_assert(sizeof(stats) == 7 * sizeof(uint64_t));
+#endif
     for (uint32_t i = 0; i < N; ++i) {
         CHECK(pieces[i].item == firstItem + i && pieces[i].cat == firstCat + i);
         CHECK(pieces[i].def == defs + 128 * i);
