@@ -73,6 +73,10 @@ can position everything before joining a lobby.
   remembers the setting. Both that switch and the widget must be enabled.
 - **Players** appears while you hold the player list key (initially
   `players_key`, Alt by default), independently of the lobby bar.
+  The list includes you once and counts each member separately, even when
+  two names match or a player has yet to send a gameplay update. The node
+  supplies the capacity. Leaving clears the list and resets both player
+  counts in `status.ini` to zero.
 - **Chat** includes recent lines, history and the message editor. Hiding
   it disables keyboard entry. The menu still accepts short messages.
 - **Voice** shows the live microphone, current speaker or audio errors.

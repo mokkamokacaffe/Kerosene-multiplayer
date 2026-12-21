@@ -4,6 +4,9 @@
 //! only reads and writes the [`Shared`] state. A disconnect is never fatal:
 //! the loop backs off and dials again.
 
+mod roster;
+
+use self::roster::Roster;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +26,7 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// What a session returns when the settings file changed under it: not a
 /// failure, and no line to log as one.
 const CHANGED: &str = "settings changed";
+const KICKED: &str = "kicked from the lobby:";
 
 /// The role of the player whose lobby it is.
 const HOST: &str = "host";
@@ -89,22 +93,21 @@ impl Want {
                 self.name = Some(name.clone());
                 // In a lobby: rejoin that one.  Out of every lobby: stay out,
                 // renaming is not a reason to create one nobody asked for.
-                self.target = if !status.code.is_empty() {
+                self.target = if self.idle {
+                    Some(Target::Idle)
+                } else if !status.code.is_empty() {
                     Some(Target::JoinCode(status.code.clone()))
                 } else if !status.room.is_empty() {
                     Some(Target::JoinRoom { id: status.room.clone(), node: status.node_id.clone() })
-                } else if self.idle {
-                    Some(Target::Idle)
                 } else {
                     None
                 };
-                self.rejoin = self.target.is_some();
-                self.idle = false;
+                self.rejoin = !self.idle && self.target.is_some();
                 let mut cfg = live.config();
                 cfg.name = name.clone();
                 live.save(&cfg);
                 shared.bump_epoch();
-                (log)(&format!("multi: renaming to {name}; rejoining the lobby"));
+                (log)(&format!("multi: renaming to {name}"));
             }
             Command::Create { public } => {
                 self.target = Some(Target::Create { public });
@@ -161,9 +164,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         if !cfg.enabled || want.idle {
             shared.update(|s| {
                 s.enabled = cfg.enabled;
-                s.connected = false;
-                s.players.clear();
-                s.role.clear();
+                s.idle = true;
                 // Nothing of the lobby we just left stays behind: a stale code
                 // would make the next rename look like a rejoin of it.
                 s.code.clear();
@@ -176,37 +177,37 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     "Multi: off (Addons > Kerosene Multi)".into()
                 };
             });
-            shared.clear_peers();
-            shared.set_world(None);
-            shared.clear_remotes();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        shared.update(|s| s.enabled = true);
+        shared.update(|s| {
+            s.enabled = true;
+            s.idle = false;
+        });
         let started = Instant::now();
         let target = want.target.clone().unwrap_or_default();
         let epoch = shared.epoch();
-        if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
+        let result = session(&shared, &cfg, &target, &mut want, &live, &log, epoch);
+        shared.end_session();
+        if let Err(why) = result {
             if why == CHANGED {
                 // The menu asked for another lobby (or the settings file
                 // changed under us): drop this session and dial the next one
                 // straight away, with no backoff and no wait in between.
                 backoff = 2;
-                shared.update(|s| s.connected = false);
                 continue;
             } else {
                 (log)(&format!("multi: {why}"));
                 shared.update(|s| {
-                    s.connected = false;
                     s.error = why.clone();
-                    s.players.clear();
-                    s.role.clear();
                     s.note = format!("Multi: {why}");
                 });
-                shared.clear_peers();
-                shared.set_world(None);
-                shared.clear_remotes();
+                if why.starts_with(KICKED) {
+                    // A removal ends membership until the player chooses another room.
+                    want.apply(Command::Leave, &shared, &live, &log);
+                    continue;
+                }
                 // A rename keeps its lobby or stops: it never creates one in
                 // its place, which is what the player asked not to happen.
                 if want.rejoin && lobbies_gone(&why) {
@@ -228,7 +229,6 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         let jitter = Duration::from_millis(u64::from((started.elapsed().subsec_nanos()) % 1000));
         let wait = Duration::from_secs(backoff) + jitter;
         (log)(&format!("multi: retrying in {} s", wait.as_secs()));
-        shared.update(|s| s.connected = false);
         std::thread::sleep(wait);
         backoff = (backoff * 2).min(30);
     }
@@ -312,11 +312,15 @@ fn session(
     };
     let mut failure = String::new();
     for node in order {
+        if epoch != shared.epoch() {
+            return Err(CHANGED.into());
+        }
         match attach(shared, cfg, log, node, target, epoch) {
             Ok(mut joined) => {
                 want.rejoin = false;
                 return relay(shared, cfg, live, log, &mut joined, version, epoch);
             }
+            Err(why) if why == CHANGED => return Err(why),
             Err(why) => {
                 (log)(&format!("multi: {why}"));
                 failure = why;
@@ -338,10 +342,8 @@ fn session(
 /// One node's socket, said hello to and in the lobby.
 struct Joined {
     ws: Ws,
-    lobby: String,
+    roster: Roster,
     code: String,
-    players: Vec<String>,
-    me: String,
     /// `"host"` when we created the lobby, `"client"` when we joined one:
     /// the host's game owns the world the others copy.
     role: String,
@@ -349,8 +351,6 @@ struct Joined {
     room: String,
     /// The node's id, which a public lobby is rejoined by.
     node_id: String,
-    /// The name we are in the lobby under.
-    name: String,
 }
 
 /// Dials one node, says who we are, and enters (or creates) the lobby.
@@ -392,30 +392,30 @@ fn attach(
         return Err(CHANGED.into());
     }
     let entered = enter_lobby(&mut ws, cfg, target)?;
+    if epoch != shared.epoch() {
+        return Err(CHANGED.into());
+    }
     let role = if entered.created { "host" } else { "client" };
     if !entered.code.is_empty() {
         (log)(&format!(
             "multi: {role} of lobby {} ({} players)",
             entered.code,
-            entered.players.len().max(1)
+            entered.roster.len()
         ));
     } else {
         (log)(&format!(
             "multi: {role} of {} ({} players)",
-            entered.lobby,
-            entered.players.len().max(1)
+            entered.roster.lobby,
+            entered.roster.len()
         ));
     }
     Ok(Joined {
         ws,
-        lobby: entered.lobby,
+        roster: entered.roster,
         code: entered.code,
-        players: entered.players,
-        me: entered.me,
         role: role.into(),
         room: entered.room,
         node_id: node.id.clone(),
-        name: entered.name,
     })
 }
 
@@ -429,9 +429,10 @@ fn relay(
     version: u64,
     epoch: u64,
 ) -> Result<(), String> {
-    let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
-    let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
-    let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
+    let Joined { ws, roster, code, role, room, node_id } = joined;
+    let lobby_id = roster.lobby.clone();
+    let (code, role) = (code.as_str(), role.as_str());
+    let (room, node_id) = (room.as_str(), node_id.as_str());
     struct Session<'a>(&'a Shared);
     impl Drop for Session<'_> {
         fn drop(&mut self) {
@@ -447,12 +448,11 @@ fn relay(
     shared.take_shots();
     shared.update(|s| {
         s.connected = true;
-        s.lobby = lobby_id.to_string();
+        s.lobby = lobby_id.clone();
         s.code = code.to_string();
         s.room = room.to_string();
         s.node_id = node_id.to_string();
-        s.name = name.to_string();
-        s.players = players.clone();
+        roster.publish(s);
         s.role = role.to_string();
         s.error.clear();
         s.note = if !code.is_empty() {
@@ -472,7 +472,6 @@ fn relay(
     let mut last_look = None;
     let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
-    let mut ping_ms = 0u32;
     loop {
         if live.version() != version || shared.epoch() != epoch {
             return Err(CHANGED.to_string());
@@ -481,6 +480,7 @@ fn relay(
         if now >= next_state {
             next_state = now + period;
             if let Some(local) = shared.local() {
+                let me = roster.local_name();
                 let mut packet =
                     State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
                 if local.look != last_look || now >= next_look {
@@ -554,16 +554,7 @@ fn relay(
         if let Some(event) = ws.next(Duration::from_millis(10))? {
             match event {
                 Event::Closed => return Err("the node closed the connection".into()),
-                Event::Text(text) => {
-                    let changed = handle(shared, &text, players, &mut ping_ms, log)?;
-                    if changed {
-                        let list = players.clone();
-                        shared.update(|s| {
-                            s.players = list.clone();
-                            s.ping_ms = ping_ms;
-                        });
-                    }
-                }
+                Event::Text(text) => handle(shared, &text, roster, log)?,
             }
         }
     }
@@ -571,15 +562,11 @@ fn relay(
 
 /// What a node answered to `create_lobby` or `join`.
 struct Entered {
-    lobby: String,
+    roster: Roster,
     code: String,
     /// A public lobby's id, which is how it is rejoined.
     room: String,
-    players: Vec<String>,
-    me: String,
     created: bool,
-    /// The name the lobby lists us under (the node may have made one up).
-    name: String,
 }
 
 /// Joins the lobby the target names, or creates one, and says what the node
@@ -632,8 +619,10 @@ fn create_lobby(ws: &mut Ws, mut payload: Value, public: bool) -> Result<Entered
     if lobby.is_empty() {
         return Err("the node created no lobby".into());
     }
-    let entered = answered(&created.payload, lobby, created.text("code"), true);
-    Ok(entered)
+    // lobby_created supplies the invite code. Only the following lobby_info
+    // identifies us, and the order of the players in either list is arbitrary.
+    let info = wait_for(ws, "lobby_info", Duration::from_secs(10))?;
+    answered(&info.payload, lobby, created.text("code"), true)
 }
 
 fn join_lobby(ws: &mut Ws, payload: Value, code: &str) -> Result<Entered, String> {
@@ -645,18 +634,21 @@ fn join_lobby(ws: &mut Ws, payload: Value, code: &str) -> Result<Entered, String
     }
     let echoed = info.text("code");
     let code = if echoed.is_empty() { code.to_string() } else { echoed };
-    Ok(answered(&info.payload, lobby, code, false))
+    answered(&info.payload, lobby, code, false)
 }
 
-fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Entered {
-    let (players, me) = lobby_people(payload);
+fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Result<Entered, String> {
+    let roster = Roster::from_info(payload).ok_or("missing local member in lobby_info")?;
+    if roster.lobby != lobby {
+        return Err("lobby_info is for another lobby".into());
+    }
     // A public lobby carries no code: its own id is what brings us back to it.
     let room = if code.is_empty() && lobby.starts_with("public::") {
         lobby.clone()
     } else {
         String::new()
     };
-    Entered { lobby, code, room, players, me: me.clone(), created, name: me }
+    Ok(Entered { roster, code, room, created })
 }
 
 // ---- The public lobby list ------------------------------------------------
@@ -727,44 +719,24 @@ fn lobbies_gone(why: &str) -> bool {
     why.contains("lobby_not_found") || why.starts_with("no node knows lobby")
 }
 
-/// The players a lobby payload lists, and which of them is us.
-fn lobby_people(payload: &Value) -> (Vec<String>, String) {
-    let me_uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-    let mut names = Vec::new();
-    let mut me = String::new();
-    if let Some(players) = payload.get("players").and_then(Value::as_array) {
-        for player in players {
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            if !me_uid.is_empty() && uid == me_uid {
-                me = name.clone();
-            }
-            names.push(name);
-        }
-    }
-    if me.is_empty() {
-        me = names.first().cloned().unwrap_or_default();
-    }
-    (names, me)
-}
-
-/// One message from the node. `Ok(true)` when the player list changed.
-fn handle(
-    shared: &Shared,
-    text: &str,
-    players: &mut Vec<String>,
-    ping_ms: &mut u32,
-    log: &Log,
-) -> Result<bool, String> {
+/// One message from the current node session.
+fn handle(shared: &Shared, text: &str, roster: &mut Roster, log: &Log) -> Result<(), String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
         (log)(&format!("multi: node error {code}: {why}"));
         return Err(format!("{code}: {why}"));
     }
+    if let Some(lobby) = message.payload["lobby_id"].as_str()
+        && lobby != roster.lobby
+    {
+        return Ok(());
+    }
     match message.op.as_str() {
         "data_relay" => {
             let from = message.text("from");
+            if !roster.is_peer(&from) {
+                return Ok(());
+            }
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
             if data["t"] == "opus16" {
                 if let Some(audio) = data["audio"].as_str()
@@ -772,7 +744,7 @@ fn handle(
                 {
                     shared.voice.receive(&from, &name, audio);
                 }
-                return Ok(false);
+                return Ok(());
             }
             if data["t"] == "chat" {
                 if let Some(text) = data["text"].as_str()
@@ -780,7 +752,7 @@ fn handle(
                 {
                     shared.chat.receive(&from, &name, text);
                 }
-                return Ok(false);
+                return Ok(());
             }
             // A round another player fired: the fiber fires it in this world,
             // so the bullet, the impact and the damage are this game's own.
@@ -788,7 +760,7 @@ fn handle(
                 if let Ok(shot) = serde_json::from_value::<Shot>(data) {
                     shared.push_shot(&from, shot);
                 }
-                return Ok(false);
+                return Ok(());
             }
             // The host's neighbourhood is its own packet kind (`t` = "e").
             if data.get("t").and_then(Value::as_str) == Some("e") {
@@ -799,14 +771,14 @@ fn handle(
                 {
                     shared.set_remotes(list);
                 }
-                return Ok(false);
+                return Ok(());
             }
-            let Ok(state) = serde_json::from_value::<State>(data) else { return Ok(false) };
+            let Ok(state) = serde_json::from_value::<State>(data) else { return Ok(()) };
             if !state.is_state() {
                 if state.t == "bye" {
                     shared.drop_peer(&from);
                 }
-                return Ok(false);
+                return Ok(());
             }
             // A host says what its game has; the others follow it.
             if state.from_host()
@@ -830,50 +802,29 @@ fn handle(
                     gun: state.g.unwrap_or_else(Gun::default),
                 },
             );
-            Ok(false)
+            Ok(())
         }
-        "player_joined" => {
-            let player = message.payload.get("player").cloned().unwrap_or(Value::Null);
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} joined"));
-            if !name.is_empty() && !players.contains(&name) {
-                players.push(name);
-            }
-            Ok(true)
-        }
-        "player_left" => {
-            let player = message.payload.get("player").cloned().unwrap_or(Value::Null);
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} left"));
-            players.retain(|p| p != &name);
-            shared.drop_peer(uid);
-            Ok(true)
-        }
-        "lobby_info" => {
-            let (people, _) = lobby_people(&message.payload);
-            *players = people;
-            Ok(true)
+        "player_joined" | "player_left" | "lobby_info" => {
+            roster.update(&message, shared, log);
+            Ok(())
         }
         "kicked" => {
             let why = message.text("reason");
-            Err(format!("kicked from the lobby: {why}"))
+            Err(format!("{KICKED} {why}"))
         }
         "pong" => {
             let sent = message.payload.get("ts").and_then(Value::as_u64).unwrap_or(0);
             if sent > 0 {
-                *ping_ms = (now_millis().saturating_sub(sent)).min(u64::from(u32::MAX)) as u32;
+                let elapsed = now_millis().saturating_sub(sent).min(u64::from(u32::MAX));
+                shared.update(|s| s.ping_ms = elapsed as u32);
             }
-            Ok(true)
+            Ok(())
         }
         "notice" => {
             (log)(&format!("multi: notice {}: {}", message.text("code"), message.text("message")));
-            Ok(false)
+            Ok(())
         }
-        _ => Ok(false),
+        _ => Ok(()),
     }
 }
 
@@ -904,7 +855,7 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// The first characters of a player uid, for a name the node did not give.
+/// The last characters of a player uid, for a name the node did not give.
 fn short(uid: &str) -> String {
     let tail: String = uid.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
     if tail.is_empty() { "player".into() } else { format!("player-{tail}") }
@@ -984,6 +935,18 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_rename_after_leaving_cannot_rejoin_the_previous_lobby() {
+        let (shared, live, log) = want_for(Config::default());
+        let mut want = Want::default();
+        shared.update(|s| s.code = "ABC234".into());
+        want.apply(Command::Leave, &shared, &live, &log);
+        want.apply(Command::Name("Ada".into()), &shared, &live, &log);
+        assert_eq!(want.effective(&live.config()).name, "Ada");
+        assert!(want.idle && !want.rejoin);
+        assert_eq!(want.target, Some(Target::Idle));
+    }
+
+    #[test]
     fn the_lobby_list_lives_beside_the_node_list() {
         assert_eq!(
             lobbies_url("https://online-services.rocknite-studio.com/nodes.json", "america"),
@@ -1002,15 +965,15 @@ mod tests {
             "player_uid": "anon_1",
             "players": [{ "player_uid": "anon_1", "username": "moi" }]
         });
-        let public = answered(&payload, "public::abc".into(), String::new(), true);
+        let public = answered(&payload, "public::abc".into(), String::new(), true).unwrap();
         assert_eq!(public.room, "public::abc");
         assert!(public.code.is_empty());
         assert!(public.created);
-        assert_eq!(public.name, "moi");
+        assert_eq!(public.roster.local_name(), "moi");
 
         let mut private = payload.clone();
         private["lobby_id"] = "private::x".into();
-        let private = answered(&private, "private::x".into(), "ABC234".into(), true);
+        let private = answered(&private, "private::x".into(), "ABC234".into(), true).unwrap();
         assert!(private.room.is_empty());
         assert_eq!(private.code, "ABC234");
     }
@@ -1076,17 +1039,159 @@ mod tests {
         assert_eq!(order, vec!["b", "a"]);
     }
 
+    fn members(others: &[&str]) -> Roster {
+        let players: Vec<_> = others.iter().chain([&"me"])
+            .map(|uid| json!({"player_uid":uid, "username":uid})).collect();
+        Roster::from_info(&json!({
+            "lobby_id":"here", "player_uid":"me", "max_players":8, "players":players
+        })).unwrap()
+    }
+
+    fn connected(others: &[&str]) -> (Shared, Roster) {
+        let roster = members(others);
+        let shared = Shared::new();
+        shared.update(|s| {
+            s.enabled = true;
+            s.connected = true;
+            s.role = "host".into();
+            s.since = Some(Instant::now());
+            roster.publish(s);
+        });
+        (shared, roster)
+    }
+
+    fn event(shared: &Shared, roster: &mut Roster, op: &str, payload: Value) {
+        let log: Log = Arc::new(|_| {});
+        handle(shared, &proto::envelope(op, payload), roster, &log).unwrap();
+    }
+
+    #[test]
+    fn lobby_info_finds_self_by_uid_and_uses_the_nodes_capacity() {
+        let info = json!({
+            "lobby_id":"private::here", "player_uid":"local", "max_players":12,
+            "players":[
+                {"player_uid":"a","username":"Sam"},
+                {"player_uid":"local","username":"Sam"},
+                {"player_uid":"a","username":"Sam"},
+                {"player_uid":"b","username":"Bee"}
+            ]
+        });
+        let entered = answered(&info, "private::here".into(), "ABC234".into(), false).unwrap();
+        let mut s = crate::share::Status { connected: true, ..Default::default() };
+        entered.roster.publish(&mut s);
+        assert_eq!(s.name, "Sam");
+        assert_eq!(s.occupancy(), "3/12");
+        assert_eq!(s.member_names().collect::<Vec<_>>(), ["You", "Bee", "Sam"]);
+        assert!(answered(&info, "different".into(), String::new(), true).is_err());
+        // The host must wait for lobby_info, not assume the first row is self.
+        let mut created = info;
+        created.as_object_mut().unwrap().remove("player_uid");
+        assert!(Roster::from_info(&created).is_none());
+    }
+
+    #[test]
+    fn two_equal_names_join_before_gameplay_and_leave_independently() {
+        let (s, mut r) = connected(&[]);
+        assert_eq!(s.status().occupancy(), "1/8");
+        for id in ["a", "b", "a"] {
+            event(&s, &mut r, "player_joined", json!({
+                "lobby_id":"here","player":{"player_uid":id,"username":"Lou"}
+            }));
+        }
+        assert!(s.peers().is_empty());
+        assert_eq!(s.status().players, ["me", "Lou", "Lou"]);
+        for id in ["a", "b"] {
+            event(&s, &mut r, "data_relay", json!({"from":id,"data":{"t":"s","n":"Lou"}}));
+        }
+        for _ in 0..2 {
+            event(&s, &mut r, "player_left", json!({"lobby_id":"here","player_uid":"a"}));
+        }
+        event(&s, &mut r, "data_relay", json!({"from":"a","data":{"t":"s","n":"late"}}));
+        assert_eq!(s.status().players, ["me", "Lou"]);
+        assert_eq!(s.peers().len(), 1);
+        assert_eq!(s.peers()[0].0, "b");
+        event(&s, &mut r, "player_left", json!({"player":{"player_uid":"b"}}));
+        assert_eq!(s.status().member_count(), 1);
+        assert!(s.peers().is_empty());
+    }
+
+    #[test]
+    fn stale_or_malformed_events_cannot_change_membership() {
+        let (s, mut r) = connected(&["a"]);
+        event(&s, &mut r, "player_left", json!({"lobby_id":"old","player_uid":"a"}));
+        event(&s, &mut r, "player_left", json!({"player_uid":"me"}));
+        event(&s, &mut r, "player_joined", json!({"player":{"username":"Sam"}}));
+        event(&s, &mut r, "player_joined", json!({"lobby_id":"old","player":{"player_uid":"b"}}));
+        event(&s, &mut r, "lobby_info", json!({"lobby_id":"here","player_uid":"me","players":[]}));
+        event(&s, &mut r, "lobby_info", json!({
+            "lobby_id":"here","player_uid":"me","players":[{"player_uid":"me"},{"username":"a"}]
+        }));
+        event(&s, &mut r, "data_relay", json!({"from":"me","data":{"t":"s"}}));
+        assert_eq!(s.status().players, ["me", "a"]);
+        assert!(s.peers().is_empty());
+    }
+
+    #[test]
+    fn full_snapshot_reconciles_gone_peers_and_renames_without_counting_twice() {
+        let (s, mut r) = connected(&["a", "b"]);
+        event(&s, &mut r, "data_relay", json!({"from":"b","data":{"t":"s"}}));
+        assert_eq!(s.peers().len(), 1);
+        event(&s, &mut r, "lobby_info", json!({
+            "lobby_id":"here","player_uid":"me","max_players":0,
+            "players":[{"player_uid":"a","username":"Ada"},{"player_uid":"me","username":"Ray"}]
+        }));
+        assert!(s.peers().is_empty());
+        assert_eq!(s.status().players, ["Ray", "Ada"]);
+        assert_eq!(s.status().occupancy(), "2");
+        event(&s, &mut r, "player_joined", json!({"player":{"player_uid":"a","username":"Dee"}}));
+        assert_eq!(s.status().players, ["Ray", "Dee"]);
+        assert_eq!(r.local_name(), "Ray");
+    }
+
+    #[test]
+    fn losing_the_gameplay_peer_does_not_remove_a_lobby_member() {
+        let (s, mut r) = connected(&["a"]);
+        for kind in ["s", "bye"] {
+            event(&s, &mut r, "data_relay", json!({"from":"a","data":{"t":kind}}));
+        }
+        assert_eq!(s.status().member_count(), 2);
+        assert!(s.peers().is_empty());
+    }
+
+    #[test]
+    fn switching_lobbies_clears_counts_and_gameplay_but_keeps_the_rename_target() {
+        let (s, mut r) = connected(&["a"]);
+        s.update(|s| {
+            s.code = "ABC234".into();
+            s.ping_ms = 42;
+        });
+        event(&s, &mut r, "data_relay", json!({"from":"a","data":{"t":"s"}}));
+        s.end_session();
+        let old = s.status();
+        assert_eq!(old.code, "ABC234");
+        assert_eq!(old.member_count(), 0);
+        assert_eq!(old.occupancy(), "0");
+        assert!(old.member_names().next().is_none());
+        assert!(!old.connected && old.since.is_none() && old.role.is_empty());
+        assert_eq!(old.ping_ms, 0);
+        assert!(old.players.is_empty() && s.peers().is_empty());
+        let next = members(&[]);
+        s.update(|s| {
+            s.connected = true;
+            next.publish(s);
+        });
+        assert_eq!(s.status().players, ["me"]);
+    }
+
     #[test]
     fn an_error_message_is_an_error() {
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&[]);
         let log: Log = Arc::new(|_| {});
         let shared = Shared::new();
         let err = handle(
             &shared,
             r#"{"v":1,"op":"error","payload":{"code":"lobby_full","message":"plein"}}"#,
             &mut players,
-            &mut ping,
             &log,
         );
         assert_eq!(err.unwrap_err(), "lobby_full: plein");
@@ -1095,11 +1200,10 @@ mod tests {
     #[test]
     fn a_state_relay_becomes_a_peer() {
         let shared = Shared::new();
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&["anon_1"]);
         let log: Log = Arc::new(|_| {});
         let text = r#"{"v":1,"op":"data_relay","payload":{"from":"anon_1","data":{"t":"s","n":"bob","p":[1.0,2.0,3.0],"h":0.5,"hp":200,"a":true}}}"#;
-        handle(&shared, text, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, text, &mut players, &log).unwrap();
         let peers = shared.peers();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].1.name, "bob");
@@ -1116,7 +1220,7 @@ mod tests {
         shared.voice.session(true);
         let log: Log = Arc::new(|_| {});
         let send = |data: &str| {
-            handle(&shared, &relay_of("u", data), &mut Vec::new(), &mut 0, &log).unwrap();
+            handle(&shared, &relay_of("u", data), &mut members(&["u"]), &log).unwrap();
         };
         let frame = r#"{"t":"opus16","audio":"YQ=="}"#;
         send(frame);
@@ -1137,7 +1241,7 @@ mod tests {
         shared.chat.reset(true);
         let log: Log = Arc::new(|_| {});
         for data in [r#"{"t":"s","n":"Lou"}"#, r#"{"t":"chat","n":"Fake","text":"hey"}"#] {
-            handle(&shared, &relay_of("u", data), &mut Vec::new(), &mut 0, &log).unwrap();
+            handle(&shared, &relay_of("u", data), &mut members(&["u"]), &log).unwrap();
         }
         assert_eq!(shared.chat.lines(false), vec!["Lou: hey"]);
     }
@@ -1148,7 +1252,7 @@ mod tests {
         let log: Log = Arc::new(|_| {});
         let shot = Shot::new(0x5875_B5DC, [2., 3., 1.], [6., 7., 8.], 18);
         let wire = relay_of("shooter", &shot.value().to_string());
-        handle(&shared, &wire, &mut Vec::new(), &mut 0, &log).unwrap();
+        handle(&shared, &wire, &mut members(&["shooter"]), &log).unwrap();
         assert_eq!(shared.take_shots(), vec![("shooter".into(), shot)]);
         assert!(shared.take_shots().is_empty());
     }
@@ -1156,11 +1260,10 @@ mod tests {
     #[test]
     fn each_player_keeps_their_look_between_updates() {
         let shared = Shared::new();
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&["p", "q"]);
         let log: Log = Arc::new(|_| {});
         let mut send = |uid: &str, data: &str| {
-            handle(&shared, &relay_of(uid, data), &mut players, &mut ping, &log).unwrap();
+            handle(&shared, &relay_of(uid, data), &mut players, &log).unwrap();
         };
         send("p", r#"{"t":"s","look":{"model":"AB","outfit":"1111222233334444"}}"#);
         send("q", r#"{"t":"s","look":{"model":"10"}}"#);
@@ -1179,11 +1282,10 @@ mod tests {
     #[test]
     fn passenger_relay_then_exit_keeps_the_driver() {
         let shared = Shared::new();
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&["p", "d"]);
         let log: Log = Arc::new(|_| {});
         let mut send = |uid: &str, data: &str| {
-            handle(&shared, &relay_of(uid, data), &mut players, &mut ping, &log).unwrap();
+            handle(&shared, &relay_of(uid, data), &mut players, &log).unwrap();
         };
         send("p", r#"{"t":"s","n":"b","passenger":{"m":42,"id":"AB"}}"#);
         send("d", r#"{"t":"s","n":"a","v":{"m":42,"id":"AB"}}"#);
@@ -1199,15 +1301,14 @@ mod tests {
     #[test]
     fn the_hosts_world_is_taken_and_a_clients_is_not() {
         let shared = Shared::new();
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&["anon_host", "anon_client"]);
         let log: Log = Arc::new(|_| {});
         let host = relay_of(
             "anon_host",
             r#"{"t":"s","n":"bob","p":[1.0,2.0,3.0],"h":0.5,"hp":200,"a":true,
                 "r":"host","w":{"tm":[21,40],"wt":305419896,"wl":3}}"#,
         );
-        handle(&shared, &host, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, &host, &mut players, &log).unwrap();
         let world = shared.world().expect("the host's world is kept");
         assert_eq!(world.tm, [21, 40]);
         assert_eq!(world.wt, 305_419_896);
@@ -1218,7 +1319,7 @@ mod tests {
             r#"{"t":"s","n":"eve","p":[4.0,5.0,6.0],"h":0.0,"hp":200,"a":true,
                 "r":"client","w":{"tm":[1,1],"wt":7,"wl":0}}"#,
         );
-        handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, &client, &mut players, &log).unwrap();
         let hosts: Vec<_> = shared.peers().into_iter()
             .filter(|(_, peer)| peer.is_host).map(|(uid, _)| uid).collect();
         assert_eq!(hosts, ["anon_host"]);
@@ -1229,14 +1330,13 @@ mod tests {
     #[test]
     fn the_hosts_neighbourhood_is_taken_and_a_clients_is_not() {
         let shared = Shared::new();
-        let mut players = Vec::new();
-        let mut ping = 0;
+        let mut players = members(&["anon_host", "anon_client"]);
         let log: Log = Arc::new(|_| {});
         let host = relay_of(
             "anon_host",
             r#"{"t":"e","r":"host","e":[{"m":100,"p":[1,2,3],"h":0.5,"k":1}]}"#,
         );
-        handle(&shared, &host, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, &host, &mut players, &log).unwrap();
         let list = shared.remotes().expect("the host's neighbourhood is kept");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].m, 100);
@@ -1247,7 +1347,7 @@ mod tests {
             "anon_client",
             r#"{"t":"e","r":"client","e":[{"m":9,"p":[0,0,0],"h":0.0,"k":0}]}"#,
         );
-        handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, &client, &mut players, &log).unwrap();
         assert!(shared.remotes().is_none());
     }
 }

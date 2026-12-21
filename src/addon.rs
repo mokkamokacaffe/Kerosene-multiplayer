@@ -666,7 +666,7 @@ fn state_line() -> String {
         return clip(&format!("error: {}", status.error), 72);
     }
     if !status.connected {
-        return "connecting...".into();
+        return if status.idle { "out of lobby" } else { "connecting..." }.into();
     }
     let place = if !status.code.is_empty() {
         format!("lobby {}", status.code)
@@ -676,19 +676,19 @@ fn state_line() -> String {
         "in a lobby".into()
     };
     let role = if status.role == "host" { "host" } else { "client" };
-    format!("{place} as {role} - {} player(s), {} ms", shared.peers().len().max(1), status.ping_ms)
+    format!("{place} as {role} - {} player(s), {} ms", status.member_count(), status.ping_ms)
 }
 
-/// Who is in the lobby: the other players, then this one.
+/// Match the held player list, including ourselves exactly once.
 fn players_line() -> String {
     let Some(shared) = crate::game::shared() else {
         return "-".into();
     };
-    let peers = shared.peers();
-    if peers.is_empty() {
+    let status = shared.status();
+    if !status.connected {
         return "-".into();
     }
-    let names: Vec<&str> = peers.iter().map(|(_, p)| p.name.as_str()).collect();
+    let names: Vec<_> = status.member_names().collect();
     clip(&names.join(", "), 72)
 }
 

@@ -91,7 +91,7 @@ impl Live {
     }
 
     /// Writes what the mod is doing, for anything outside the game to read.
-    pub fn publish(&self, status: &Status, peers: usize) {
+    pub fn publish(&self, status: &Status) {
         if self.status.as_os_str().is_empty() {
             return;
         }
@@ -99,6 +99,8 @@ impl Live {
             "off"
         } else if status.connected {
             "connected"
+        } else if status.idle {
+            "idle"
         } else if status.error.is_empty() {
             "connecting"
         } else {
@@ -108,14 +110,13 @@ impl Live {
             .filter(|(at, _)| status.connected && status.role == "host"
                 && at.elapsed() < std::time::Duration::from_secs(3))
             .map(|(_, line)| one_line(line)).unwrap_or_default();
-        let players = if status.connected { peers.max(1) } else { 0 };
+        let players = status.member_count();
         let discord_rpc = u8::from(self.config().discord_rpc);
-        let lobby_size = if status.connected { status.players.len().max(peers + 1) } else { 0 };
         let text = format!(
             "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
              discord_rpc={discord_rpc}\n\
-             lobby_size={lobby_size}\n\
+             lobby_size={players}\n\
              state={state}\n\
              role={}\n\
              node={}\n\
@@ -199,7 +200,7 @@ mod tests {
         let live = Live::new(PathBuf::new(), PathBuf::new(), Config::default());
         assert!(!live.reload());
         assert_eq!(live.version(), 0);
-        live.publish(&Status::default(), 0);
+        live.publish(&Status::default());
     }
 
     #[test]
@@ -210,6 +211,7 @@ mod tests {
         let connected = Status {
             enabled: true,
             connected: true,
+            players: vec!["Me".into(), "Alex".into(), "Alex".into()],
             solo_check: Some((std::time::Instant::now(), "same-car".into())),
             node: "ROCKNITE EU-FR 1".into(),
             code: "ABC234".into(),
@@ -218,30 +220,39 @@ mod tests {
             note: "Multi: lobby ABC234\nsecond line".into(),
             ..Status::default()
         };
-        live.publish(&connected, 2);
+        live.publish(&connected);
         let text = std::fs::read_to_string(&status).unwrap();
         assert!(text.contains("state=connected\n"));
         assert!(text.contains("role=host\n"));
         assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
         assert!(text.contains("code=ABC234\n"));
-        assert!(text.contains("players=2\n"));
+        assert!(text.contains("players=3\n"));
+        assert!(text.contains("lobby_size=3\n"));
         assert!(text.contains("ping=48\n"));
         assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
 
         live.publish(&Status {
             room: "public::abc".into(), node_id: "eu-1".into(), code: String::new(),
+            players: vec!["Me".into()],
             ..connected
-        }, 1);
+        });
         let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.contains("players=1\n") && text.contains("lobby_size=1\n"));
         assert!(text.contains("solo_check=same-car\n"));
         assert!(text.contains("room=public::abc\n"));
         assert!(text.contains("node_id=eu-1\n"));
 
-        live.publish(&Status { enabled: false, ..Status::default() }, 0);
+        live.publish(&Status { enabled: true, idle: true, ..Status::default() });
+        let idle = std::fs::read_to_string(&status).unwrap();
+        assert!(idle.contains("state=idle\n"));
+        assert!(idle.contains("players=0\n") && idle.contains("lobby_size=0\n"));
+
+        live.publish(&Status { enabled: false, ..Status::default() });
         let text = std::fs::read_to_string(&status).unwrap();
         assert!(text.contains("solo_check=\n"));
         assert!(text.contains("state=off\n"));
         assert!(text.contains("players=0\n"));
+        assert!(text.contains("lobby_size=0\n"));
         assert!(text.contains("node=\n"));
     }
 }

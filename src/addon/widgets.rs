@@ -245,7 +245,7 @@ unsafe extern "C" fn status(_: Ctx, f: *const Frame) {
             ink::TEXT,
         )
     } else {
-        game::status_parts(&s, s.players.len().max(1), game::capacity())
+        game::status_parts(&s)
     };
     v.panel(0., v.h, edge);
     v.label(18., 22., 82., 19., ink::ACCENT, "MULTI");
@@ -268,19 +268,17 @@ unsafe extern "C" fn players(_: Ctx, f: *const Frame) {
     if !v.editing && !input::players_held() {
         return;
     }
-    let mut names = vec!["You".to_owned()];
-    let mut connected = v.editing;
-    if v.editing {
-        names.extend(["Alex".into(), "Sam".into()]);
-    } else if let Some(shared) = game::shared() {
-        let s = shared.status();
-        connected = s.connected;
-        if !s.role.is_empty() {
-            names[0] = format!("You   /   {}", s.role);
+    let (names, occupancy) = if v.editing {
+        (vec!["You".to_owned(), "Alex".into(), "Sam".into()], "3/8".to_owned())
+    } else {
+        let s = game::shared().map(|shared| shared.status()).unwrap_or_default();
+        let mut names: Vec<_> = s.member_names().take(64).map(str::to_owned).collect();
+        if let Some(first) = names.first_mut().filter(|_| !s.role.is_empty()) {
+            *first = format!("You   /   {}", s.role);
         }
-        names.extend(shared.peers().into_iter().take(63).map(|(_, p)| p.name));
-    }
-    let columns = names.len().div_ceil(16);
+        (names, s.occupancy())
+    };
+    let columns = names.len().div_ceil(16).max(1);
     let rows = names.len().div_ceil(columns);
     let step = if rows > 12 { 19. } else { 25. };
     let width = (v.w - 24.) / columns as f32;
@@ -291,7 +289,7 @@ unsafe extern "C" fn players(_: Ctx, f: *const Frame) {
         350.,
         16.,
         ink::DIM,
-        if connected { "IN LOBBY" } else { "NO LOBBY" },
+        if names.is_empty() { "NO LOBBY" } else { "IN LOBBY" },
     );
     v.label(
         v.w - 86.,
@@ -299,7 +297,7 @@ unsafe extern "C" fn players(_: Ctx, f: *const Frame) {
         78.,
         16.,
         ink::TEXT,
-        &format!("{} / {}", names.len(), game::capacity()),
+        &occupancy,
     );
     for (i, name) in names.iter().enumerate() {
         let x = 16. + width * (i / rows) as f32;

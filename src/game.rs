@@ -4413,7 +4413,7 @@ unsafe fn boot(module: Module) {
             (state.enabled && state.connected && switches.config().discord_rpc).then(|| crate::discord::Lobby {
                 host: state.role == "host",
                 public: !state.room.is_empty(),
-                count: state.players.len().max(presence.peers().len() + 1),
+                count: state.member_count(),
             })
         })
     });
@@ -4425,7 +4425,7 @@ unsafe fn boot(module: Module) {
             if published.reload() {
                 watched.voice.configure(&published.config());
             }
-            published.publish(&watched.status(), watched.peers().len());
+            published.publish(&watched.status());
             std::thread::sleep(Duration::from_millis(1000));
         });
 
@@ -5412,10 +5412,6 @@ pub(crate) fn changed_note(note: &str) -> Option<String> {
     (!note.is_empty()).then(|| note.to_owned())
 }
 
-pub(crate) fn capacity() -> u32 {
-    CONFIG.get().map_or(8, |cfg| cfg.max_players)
-}
-
 pub(crate) fn toggle_status() {
     HUD.fetch_xor(true, Ordering::Relaxed);
 }
@@ -5466,15 +5462,11 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     if !HUD.load(Ordering::Relaxed) {
         return;
     }
-    let peers = shared.peers();
-    let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
-    let players = peers.len() + 1;
-
     // The status is one pill at the top centre: a bar of the state's colour,
     // the mod's name, then what the lobby is -- and, on the right and dimmed,
     // the node it is on.  The pill is the same size every frame, so a digit
     // changing never moves it and the line inside it never jumps.
-    let (edge, detail, tint) = status_parts(&status, players, max);
+    let (edge, detail, tint) = status_parts(&status);
     let left = (1.0 - STATUS_WIDTH) * 0.5;
     let top = 0.010;
     unsafe {
@@ -5504,11 +5496,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     // Held down: who is in the lobby, right under the pill, and gone the moment
     // the key is let go.  The same width as the pill, so the two read as one
     // block and neither moves under the other.
-    let mut names: Vec<(&str, bool)> = Vec::with_capacity(players);
-    names.push(("you", true));
-    names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false)));
     let top = top + STATUS_HEIGHT + 0.006;
-    let height = LIST_HEAD + names.len() as f32 * LIST_LINE + 0.006;
+    let height = LIST_HEAD + status.member_count() as f32 * LIST_LINE + 0.006;
     unsafe {
         rect(hook, left, top, LIST_WIDTH, height, ink::GLASS);
         rect(hook, left, top, LIST_WIDTH, 0.0014, ink::ACCENT);
@@ -5522,14 +5511,9 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             0,
         );
         if status.connected {
-            let count = if max == 0 {
-                players.to_string()
-            } else {
-                format!("{players}/{max}")
-            };
             text(
                 hook,
-                &count,
+                &status.occupancy(),
                 left + LIST_WIDTH - 0.014,
                 top + 0.005,
                 LIST_SIZE,
@@ -5537,7 +5521,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 2,
             );
         }
-        for (i, (name, you)) in names.iter().enumerate() {
+        for (i, name) in status.member_names().enumerate() {
+            let you = i == 0;
             let y = top + LIST_HEAD + i as f32 * LIST_LINE;
             rect(
                 hook,
@@ -5545,7 +5530,7 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 y + 0.006,
                 0.006,
                 0.006,
-                if *you { ink::ACCENT } else { ink::OK },
+                if you { ink::ACCENT } else { ink::OK },
             );
             text(
                 hook,
@@ -5553,10 +5538,10 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 left + 0.030,
                 y + 0.001,
                 LIST_SIZE,
-                if *you { ink::TEXT } else { ink::DIM },
+                if you { ink::TEXT } else { ink::DIM },
                 0,
             );
-            if *you && !status.role.is_empty() {
+            if you && !status.role.is_empty() {
                 text(
                     hook,
                     &status.role,
@@ -5614,12 +5599,14 @@ fn clip(text: &str, chars: usize) -> String {
 
 /// What the status pill says, and in which colour: the bar's colour, the line
 /// itself, and its tint.
-pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
+pub(crate) fn status_parts(status: &Status) -> (u32, String, u32) {
     if !status.enabled {
         return (ink::MUTED, "off    Addons > Kerosene Multi".into(), ink::DIM);
     }
     if !status.connected {
-        return if status.error.is_empty() {
+        return if status.idle {
+            (ink::DIM, "out of lobby".into(), ink::DIM)
+        } else if status.error.is_empty() {
             (ink::WARN, "connecting...".into(), ink::WARN)
         } else {
             (ink::BAD, clip(&status.error, 40), ink::BAD)
@@ -5631,11 +5618,7 @@ pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, S
     } else if !status.room.is_empty() {
         parts.push(short_id(&status.room));
     }
-    parts.push(if max == 0 {
-        players.to_string()
-    } else {
-        format!("{players}/{max}")
-    });
+    parts.push(status.occupancy());
     if !status.role.is_empty() {
         parts.push(status.role.clone());
     }

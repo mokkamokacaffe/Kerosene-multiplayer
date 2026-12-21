@@ -57,6 +57,8 @@ pub struct Status {
     /// The Multiplayer tab's switch: off means nothing is sent.
     pub enabled: bool,
     pub connected: bool,
+    /// The user left the lobby and is not currently dialing another one.
+    pub idle: bool,
     pub node: String,
     /// The node's id, which a public lobby is rejoined by.
     pub node_id: String,
@@ -66,7 +68,11 @@ pub struct Status {
     pub lobby: String,
     /// The name this player is in the lobby under.
     pub name: String,
+    /// Node roster in display order. Self comes first, followed by the other
+    /// members, including those that have not sent gameplay state yet.
     pub players: Vec<String>,
+    /// Capacity reported by this lobby. Zero means no advertised limit.
+    pub max_players: u32,
     pub ping_ms: u32,
     /// `"host"` on the player whose lobby it is, `"client"` on the others.
     pub role: String,
@@ -74,6 +80,27 @@ pub struct Status {
     pub since: Option<Instant>,
     /// Last line worth logging, so the fiber logs a change once.
     pub note: String,
+}
+
+impl Status {
+    pub fn member_count(&self) -> usize {
+        if self.connected { self.players.len() } else { 0 }
+    }
+
+    pub fn occupancy(&self) -> String {
+        let count = self.member_count();
+        if !self.connected || self.max_players == 0 {
+            count.to_string()
+        } else {
+            format!("{count}/{}", self.max_players)
+        }
+    }
+
+    /// Replace just the first (local) entry, even if a guest has the same name.
+    pub fn member_names(&self) -> impl Iterator<Item = &str> {
+        self.players.iter().take(self.member_count()).enumerate()
+            .map(|(i, name)| if i == 0 { "You" } else { name.as_str() })
+    }
 }
 
 /// A public lobby the service lists, as the Addons page shows it.
@@ -381,6 +408,24 @@ impl Shared {
         if let Ok(mut peers) = self.peers.lock() {
             peers.remove(uid);
         }
+    }
+
+    /// A quick lobby switch also ends the old session. Preserve the destination
+    /// until the queued rename command has had a chance to rejoin it.
+    pub(crate) fn end_session(&self) {
+        self.update(|s| {
+            s.connected = false;
+            s.since = None;
+            s.solo_check = None;
+            s.players.clear();
+            s.max_players = 0;
+            s.name.clear();
+            s.role.clear();
+            s.ping_ms = 0;
+        });
+        self.clear_peers();
+        self.set_world(None);
+        self.clear_remotes();
     }
 
     pub fn clear_peers(&self) {
