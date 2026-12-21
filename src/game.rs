@@ -1348,16 +1348,31 @@ unsafe fn set_heading(hook: &Hook, e: Entity, h: f32) {
 }
 
 unsafe fn show_ped(hook: &Hook, e: Entity) {
-    unsafe { show_copy(hook, e, true) }
+    unsafe { prepare_copy(hook, e, true, true) }
 }
 
-unsafe fn show_copy(hook: &Hook, e: Entity, invincible: bool) {
+/// Change only a remote character's visibility. Reassert a local hide on the
+/// existing one-second check in case the game showed the ped again on seating.
+fn visibility_change(
+    me: Entity,
+    copy: Entity,
+    was_hidden: bool,
+    hide: bool,
+    periodic: bool,
+) -> Option<bool> {
+    if !copy.valid() || copy == me {
+        return None;
+    }
+    (was_hidden != hide || (periodic && hide)).then_some(!hide)
+}
+
+unsafe fn prepare_copy(hook: &Hook, e: Entity, invincible: bool, visible: bool) {
     let [a, b] = e.cells();
     unsafe {
         // The game's own async create leaves a new ped invisible, and a
         // mission entity is not cleared away by the world's cleanup.
         call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[a, b, 1, 1]);
-        call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 1]);
+        call(hook, id::SET_ENTITY_VISIBLE, &[a, b, visible as u64]);
         call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, invincible as u64]);
     }
 }
@@ -3694,6 +3709,8 @@ struct Puppet {
     dress_tries: u8,
     dress_cursor: usize,
     entity: Entity,
+    /// Local visibility of the character only. Its vehicle can carry other players.
+    hidden: bool,
     p: [f32; 3],
     h: f32,
     retry: Instant,
@@ -4359,7 +4376,7 @@ unsafe fn boot(module: Module) {
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
-    log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    log_line(hook, &format!("settings: sync_hz={} model={}", cfg.sync_hz, cfg.ped_model));
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
         && let Some((settings, _)) = config_files(module)
@@ -4722,6 +4739,8 @@ unsafe fn tick(
         }
     }
 
+    // Keep hidden players here: dropping a driver's puppet also removes its
+    // shared car and stops replay_shots from resolving the sender.
     let mut peers = shared.peers();
     // The local owner decides death. Retire the visual copy until
     // the owner reports a respawn, using the same cleanup as a departure.
@@ -4763,6 +4782,7 @@ unsafe fn tick(
             dress_tries: 0,
             dress_cursor: 0,
             entity: Entity::default(),
+            hidden: false,
             p: peer.p,
             h: peer.h,
             retry: now,
@@ -4848,15 +4868,17 @@ unsafe fn tick(
             puppet.retry = now;
             puppet.seat_at = now;
         }
+        let hide = !uid.starts_with("legs-test-") && shared.player_hidden(uid);
         if !puppet.entity.valid() {
             unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
             if streamed && now >= puppet.retry {
                 puppet.retry = now + Duration::from_secs(3);
                 match spawner.ped(hook, key, peer.p, peer.h) {
                     Ok(entity) => {
+                        puppet.hidden = hide && entity != ped;
                         unsafe {
                             let target = pvp_copy(uid, ped, entity);
-                            show_copy(hook, entity, !target);
+                            prepare_copy(hook, entity, !target, !puppet.hidden);
                             give_body(hook, entity);
                             give_gait(hook, entity);
                             if target {
@@ -4919,7 +4941,8 @@ unsafe fn tick(
         }
         // Moving every frame must not postpone the periodic protection check.
         let periodic = now >= puppet.checked;
-        if fresh || periodic {
+        let visibility = visibility_change(ped, puppet.entity, puppet.hidden, hide, periodic);
+        if fresh || periodic || visibility.is_some() {
             if !unsafe { exists(hook, puppet.entity) } {
                 if let Some(car) = puppet.ride.take() {
                     unsafe { delete(hook, car) };
@@ -4928,6 +4951,11 @@ unsafe fn tick(
                 puppet.entity = Entity::default();
                 continue;
             }
+        }
+        if let Some(visible) = visibility {
+            let [a, b] = puppet.entity.cells();
+            unsafe { call(hook, id::SET_ENTITY_VISIBLE, &[a, b, visible as u64]) };
+            puppet.hidden = !visible;
         }
         if periodic {
             puppet.checked = now + Duration::from_secs(1);
@@ -5614,7 +5642,7 @@ pub(crate) fn status_parts(status: &Status) -> (u32, String, u32) {
     }
     let mut parts: Vec<String> = Vec::new();
     if !status.code.is_empty() {
-        parts.push(status.code.clone());
+        parts.push("Private".to_string());
     } else if !status.room.is_empty() {
         parts.push(short_id(&status.room));
     }
@@ -5708,6 +5736,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn local_visibility_is_reversible_and_does_not_write_every_frame() {
+        let me = Entity { a: 1, b: 2 };
+        let copy = Entity { a: 3, b: 4 };
+        assert_eq!(visibility_change(me, copy, false, true, false), Some(false));
+        assert_eq!(visibility_change(me, copy, true, true, false), None);
+        assert_eq!(visibility_change(me, copy, true, true, true), Some(false));
+        assert_eq!(visibility_change(me, copy, true, false, false), Some(true));
+        assert_eq!(visibility_change(me, copy, false, false, true), None);
+        assert_eq!(visibility_change(me, me, false, true, true), None);
+        assert_eq!(visibility_change(me, Entity::default(), false, true, true), None);
+    }
 
     #[test]
     fn street_and_player_strides_survive_jitter_but_turn_and_change_pace() {

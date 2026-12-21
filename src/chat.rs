@@ -1,6 +1,6 @@
 //! Lobby-scoped transient chat. Names come from peer state, never from chat payloads.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -14,6 +14,8 @@ struct State {
     pending: VecDeque<String>,
     history: VecDeque<(Instant, String)>,
     recent: HashMap<String, Instant>,
+    hide_all: bool,
+    hidden: HashSet<String>,
 }
 #[derive(Default)]
 pub struct Chat(Mutex<State>);
@@ -41,6 +43,8 @@ impl Chat {
             *s = State {
                 joined: s.joined,
                 active: enabled && s.joined,
+                hide_all: s.hide_all,
+                hidden: std::mem::take(&mut s.hidden),
                 ..State::default()
             };
         }
@@ -56,6 +60,35 @@ impl Chat {
     }
     pub fn active(&self) -> bool {
         self.0.lock().is_ok_and(|s| s.active)
+    }
+    /// Filter incoming messages for this lobby only. A room-wide override
+    /// leaves the individual choices intact when it is switched back off.
+    pub fn hide_local(&self, uid: Option<&str>, hidden: bool) {
+        if let Ok(mut s) = self.0.lock()
+            && s.joined
+        {
+            match uid {
+                None => s.hide_all = hidden,
+                Some(id) if hidden => {
+                    s.hidden.insert(id.to_owned());
+                }
+                Some(id) => {
+                    s.hidden.remove(id);
+                }
+            }
+        }
+    }
+    pub fn clear_local_filter(&self, uid: &str) {
+        if let Ok(mut s) = self.0.lock() {
+            s.hidden.remove(uid);
+            s.recent.remove(uid);
+        }
+    }
+    pub fn reset_local_filters(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.hide_all = false;
+            s.hidden.clear();
+        }
     }
     pub fn draft(&self) -> Option<String> {
         self.0.lock().ok()?.draft.clone()
@@ -111,6 +144,9 @@ impl Chat {
     }
     fn post(&self, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
         let mut s = self.0.lock().map_err(|_| "Chat unavailable")?;
+        if !id.is_empty() && (s.hide_all || s.hidden.contains(id)) {
+            return Ok(());
+        }
         Self::append(&mut s, id, name, text)
     }
     fn append(s: &mut State, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
@@ -183,6 +219,46 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn local_filters_follow_uids_and_leave_outgoing_chat_alone() {
+        let chat = Chat::default();
+        chat.session(true, true);
+        chat.hide_local(Some("a"), true);
+        chat.hide_local(None, true);
+        chat.receive("b", "Sam", "hidden by global");
+        chat.send("outgoing").unwrap();
+        assert_eq!(chat.take().as_deref(), Some("outgoing"));
+        chat.hide_local(None, false);
+        chat.receive("a", "Sam", "hidden individually");
+        chat.receive("b", "Sam", "visible");
+        assert_eq!(chat.lines(true), ["You: outgoing", "Sam: visible"]);
+        chat.hide_local(Some("a"), false);
+        chat.receive("a", "Sam", "unhidden");
+        assert_eq!(chat.lines(false).last().unwrap(), "Sam: unhidden");
+    }
+    #[test]
+    fn local_chat_filters_survive_settings_but_not_departures_or_sessions() {
+        let chat = Chat::default();
+        chat.session(true, false);
+        chat.hide_local(Some("a"), true);
+        chat.enable(true);
+        chat.receive("a", "Ana", "hidden");
+        assert!(chat.lines(true).is_empty());
+        chat.clear_local_filter("a");
+        chat.receive("a", "Ana", "rejoined");
+        assert_eq!(chat.lines(true), ["Ana: rejoined"]);
+        chat.hide_local(Some("b"), true);
+        chat.hide_local(None, true);
+        chat.reset_local_filters();
+        chat.receive("b", "Leo", "reset");
+        assert_eq!(chat.lines(true).last().unwrap(), "Leo: reset");
+        chat.hide_local(Some("b"), true);
+        chat.hide_local(None, true);
+        chat.reset(false);
+        chat.reset(true);
+        chat.receive("b", "Leo", "new room");
+        assert_eq!(chat.lines(true), ["Leo: new room"]);
+    }
     #[test]
     fn typed_chat_is_unicode_and_clears_on_session_change() {
         let c = Chat::default();

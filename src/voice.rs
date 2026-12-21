@@ -1,7 +1,7 @@
 //! Bounded lobby audio. Each Opus packet contains 60 ms of mono speech.
 //! The network thread never opens audio devices or decodes peer input.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 #[cfg(windows)]
@@ -42,9 +42,12 @@ struct State {
     generation: u64,
     outgoing: VecDeque<(Instant, String)>,
     incoming: HashMap<String, VecDeque<(Instant, Vec<u8>)>>,
+    mute_all: bool,
+    muted: HashSet<String>,
+    playback_revision: u64,
     focus: Option<Instant>,
     mic: bool,
-    speaker: Option<(Instant, String)>,
+    speaker: Option<(Instant, String, String)>, // time, UID, display name
     error: Option<&'static str>,
 }
 
@@ -69,6 +72,12 @@ impl State {
     fn active(&self) -> Option<u64> {
         (self.mode != Mode::Off && self.joined).then_some(self.generation)
     }
+    fn discard_speaker(&mut self, uid: &str) {
+        self.incoming.remove(uid);
+        if self.speaker.as_ref().is_some_and(|(_, id, _)| id == uid) {
+            self.speaker = None;
+        }
+    }
 }
 impl Voice {
     pub fn foreground(&self, ready: bool, held: Option<bool>) {
@@ -84,7 +93,54 @@ impl Voice {
     pub fn session(&self, joined: bool) {
         if let Ok(mut s) = self.0.lock() {
             s.clear();
+            s.mute_all = false;
+            s.muted.clear();
             s.joined = joined
+        }
+    }
+    /// A receive-only mute. Preserve individual choices under the global
+    /// override and leave the microphone and outgoing queue untouched.
+    pub fn mute_local(&self, uid: Option<&str>, muted: bool) {
+        let Ok(mut s) = self.0.lock() else { return };
+        if !s.joined {
+            return;
+        }
+        match uid {
+            None => {
+                if s.mute_all == muted {
+                    return;
+                }
+                s.mute_all = muted;
+                if !muted {
+                    return;
+                }
+                s.incoming.clear();
+                s.speaker = None;
+            }
+            Some(id) if muted => {
+                if !s.muted.insert(id.to_owned()) {
+                    return;
+                }
+                s.discard_speaker(id);
+            }
+            Some(id) => {
+                s.muted.remove(id);
+                return;
+            }
+        }
+        // Some mixed buffers may already be in the Windows playback queue.
+        s.playback_revision = s.playback_revision.wrapping_add(1);
+    }
+    pub fn clear_local_filter(&self, uid: &str) {
+        if let Ok(mut s) = self.0.lock() {
+            s.muted.remove(uid);
+            s.discard_speaker(uid);
+        }
+    }
+    pub fn reset_local_filters(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.mute_all = false;
+            s.muted.clear();
         }
     }
     pub fn configure(&self, cfg: &crate::config::Config) {
@@ -123,7 +179,11 @@ impl Voice {
             return;
         }
         let Ok(mut s) = self.0.lock() else { return };
-        if s.active().is_none() || (s.incoming.len() >= 8 && !s.incoming.contains_key(id)) {
+        if s.active().is_none()
+            || s.mute_all
+            || s.muted.contains(id)
+            || (s.incoming.len() >= 8 && !s.incoming.contains_key(id))
+        {
             return;
         }
         let Ok(bytes) = STANDARD.decode(data) else {
@@ -140,6 +200,7 @@ impl Voice {
         q.push_back((now, bytes));
         s.speaker = Some((
             now,
+            id.to_owned(),
             name.chars().filter(|c| !c.is_control()).take(20).collect(),
         ));
     }
@@ -160,8 +221,8 @@ impl Voice {
         }
         s.speaker
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_millis(450))
-            .map(|(_, n)| format!("VOICE   {n}"))
+            .filter(|(at, _, _)| at.elapsed() < Duration::from_millis(450))
+            .map(|(_, _, n)| format!("VOICE   {n}"))
     }
 }
 
@@ -247,6 +308,55 @@ pub use device::{devices, run};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_mute_drops_queued_audio_by_uid_without_interrupting_transmission() {
+        let v = Voice::default();
+        v.session(true);
+        v.enable(true);
+        let g = v.0.lock().unwrap().active().unwrap();
+        v.capture(g, "sending".into());
+        v.receive("b", "Sam", "Yg==");
+        v.receive("a", "Sam", "YQ==");
+        v.mute_local(Some("a"), true);
+        assert!(v.indicator().is_none());
+        v.receive("a", "Sam", "YQ==");
+        assert_eq!(v.packets(g), vec![("b".into(), vec![b'b'])]);
+        v.receive("b", "Sam", "Yg==");
+        v.mute_local(None, true);
+        v.receive("b", "Sam", "Yg==");
+        assert!(v.packets(g).is_empty() && v.indicator().is_none());
+        assert_eq!(v.take().as_deref(), Some("sending"));
+        v.mute_local(None, false);
+        v.receive("a", "Sam", "YQ==");
+        v.receive("b", "Sam", "Yg==");
+        assert_eq!(v.packets(g), vec![("b".into(), vec![b'b'])]);
+        v.mute_local(Some("a"), false);
+        v.receive("a", "Sam", "YQ==");
+        assert_eq!(v.packets(g), vec![("a".into(), vec![b'a'])]);
+    }
+    #[test]
+    fn local_voice_filters_survive_device_settings_but_clear_on_session_change() {
+        let v = Voice::default();
+        v.session(true);
+        v.mute_local(Some("a"), true);
+        v.configure(&crate::config::Config::parse("voice=open"));
+        v.receive("a", "Ana", "YQ==");
+        assert!(v.indicator().is_none());
+        v.clear_local_filter("a");
+        v.receive("a", "Ana", "YQ==");
+        assert_eq!(v.indicator().as_deref(), Some("VOICE   Ana"));
+        v.mute_local(Some("a"), true);
+        v.mute_local(None, true);
+        v.reset_local_filters();
+        v.receive("a", "Ana", "YQ==");
+        assert!(v.indicator().is_some());
+        v.mute_local(Some("a"), true);
+        v.mute_local(None, true);
+        v.session(false);
+        v.session(true);
+        v.receive("a", "Ana", "YQ==");
+        assert!(v.indicator().is_some());
+    }
     #[test]
     fn mode_and_device_changes_cancel_pending_audio() {
         assert!(!Mode::Off.transmitting(true, true, true));

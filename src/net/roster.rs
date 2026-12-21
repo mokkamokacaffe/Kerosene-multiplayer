@@ -68,6 +68,11 @@ impl Roster {
         status.max_players = self.capacity;
     }
 
+    pub fn sync(&self, shared: &Shared, status: &mut Status) {
+        self.publish(status);
+        shared.reconcile_members(&self.names, &self.local);
+    }
+
     pub fn update(&mut self, event: &Message, shared: &Shared, log: &Log) {
         let data = &event.payload;
         match event.op.as_str() {
@@ -106,6 +111,6 @@ impl Roster {
             }
             _ => return,
         }
-        shared.update(|status| self.publish(status));
+        shared.update(|status| self.sync(shared, status));
     }
 }

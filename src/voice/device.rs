@@ -234,6 +234,7 @@ pub fn run(shared: Arc<Shared>) {
         let mut output: Option<Device> = None;
         let mut enc = None;
         let mut mixer = audio::Mixer::default();
+        let mut playback_revision = 0;
         let mut last_play = Instant::now();
         // Require a new press after joining, enabling voice or switching windows.
         let mut armed = false;
@@ -256,7 +257,16 @@ pub fn run(shared: Arc<Shared>) {
             }
             let talk = mode.transmitting(permitted, armed, down);
             s.mic = talk && input.is_some();
+            let revision = s.playback_revision;
             drop(s);
+            if playback_revision != revision {
+                // Already mixed audio cannot be separated by speaker. Drop
+                // only playback, outside the lock, then resume from the
+                // remaining speakers' queues. Recording stays active.
+                playback_revision = revision;
+                output = None;
+                mixer = audio::Mixer::default();
+            }
             if !talk {
                 input = None;
                 enc = None;

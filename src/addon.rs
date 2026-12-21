@@ -19,6 +19,8 @@
 
 pub(crate) mod input;
 mod chat_menu;
+mod invite;
+mod lobby;
 pub(crate) mod widgets;
 
 use core::ffi::{CStr, c_char, c_void};
@@ -200,6 +202,7 @@ static CHAT_ROW: AtomicI32 = AtomicI32::new(0);
 static HUD_ROW: AtomicI32 = AtomicI32::new(0);
 /// The values seen last, so a change made elsewhere (a hand-edited
 /// `settings.ini`) moves the rows here too.
+static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SEEN_ON: AtomicI32 = AtomicI32::new(-1);
 static SEEN_HUD: AtomicI32 = AtomicI32::new(-1);
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -264,6 +267,7 @@ unsafe extern "C" fn on_name(_user: *mut c_void, value: *const c_char) {
         return;
     }
     if let Some(shared) = crate::game::shared() {
+        lobby::sync_name(&name);
         shared.ask(Command::Name(name));
     }
 }
@@ -271,35 +275,32 @@ unsafe extern "C" fn on_name(_user: *mut c_void, value: *const c_char) {
 /// A private lobby's 6-character code: joining it, as the overlay's "join with
 /// a code" does.
 unsafe extern "C" fn on_code(_user: *mut c_void, value: *const c_char) {
-    let code: String = unsafe { text_of(value) }
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if code.chars().count() != 6 {
+    let code = unsafe { text_of(value) }.trim().to_ascii_uppercase();
+    lobby::clear_input();
+    if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
         unsafe { notify("A lobby code is 6 letters or digits") };
         return;
     }
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::JoinCode(code));
+        lobby::request(shared, Command::JoinCode(code));
     }
 }
 
 unsafe extern "C" fn create_private(_user: *mut c_void) {
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: false });
+        lobby::request(shared, Command::Create { public: false });
     }
 }
 
 unsafe extern "C" fn create_public(_user: *mut c_void) {
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: true });
+        lobby::request(shared, Command::Create { public: true });
     }
 }
 
 unsafe extern "C" fn leave(_user: *mut c_void) {
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Leave);
+        lobby::request(shared, Command::Leave);
     }
 }
 
@@ -320,7 +321,7 @@ unsafe extern "C" fn join_listed(user: *mut c_void) {
         return;
     }
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::JoinRoom { id: room.id.clone(), node: room.node.clone() });
+        lobby::request(shared, Command::JoinRoom { id: room.id.clone(), node: room.node.clone() });
     }
 }
 
@@ -376,15 +377,25 @@ unsafe extern "C" fn list_text(_user: *mut c_void, out: *mut c_char, capacity: u
 /// Moves the switch and the status-line row when something else changed them
 /// (`settings.ini` edited by hand), and keeps the public lobby list current.
 unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
+    let menu = menu_open();
+    let changed = MENU_WAS_OPEN.swap(menu, Ordering::Relaxed) != menu;
     if let Some(shared) = crate::game::shared() {
-        let menu = menu_open();
         let typing = input::tick(&shared.chat, menu);
         input::display_tick(!menu && !typing);
         shared.voice.foreground(!menu && !typing, input::talk());
     }
     let started = START.get_or_init(Instant::now);
     let now = started.elapsed().as_millis() as u64;
-    if now.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) < 250 {
+    // A quick close and reopen must conceal the code and cancel pending
+    // actions even when both happen within one 250 ms roster interval.
+    let due = now.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) >= 250;
+    if (changed || (due && menu))
+        && let Some(api) = api()
+        && let Some(shared) = crate::game::shared()
+    {
+        lobby::tick(api, shared, menu);
+    }
+    if !due {
         return;
     }
     LAST_TICK.store(now, Ordering::Relaxed);
@@ -461,7 +472,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     API.store(table as *mut ApiV1, Ordering::SeqCst);
     let context = ctx(api);
 
-    // The page: the same five things the overlay does, in Kerosene's menu.
+    // Keep connection, chat and display settings on the main addon page.
     let page = unsafe { (api.menu_create)(context, c"Multiplayer".as_ptr()) };
     if page == 0 {
         return 1;
@@ -481,10 +492,11 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
     ON.store(on as i32, Ordering::Relaxed);
+    let switch = lobby::build(api, page, &cfg);
     chat_menu::build(api, context, page, &cfg);
     SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
 
-    let _ = unsafe {
+    let name_row = unsafe {
         (api.add_text_input)(
             context,
             page,
@@ -496,6 +508,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
             core::ptr::null_mut(),
         )
     };
+    lobby::track_name(name_row);
 
     let _ = unsafe {
         (api.add_info)(
@@ -518,11 +531,10 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
 
-    let _ = unsafe { (api.add_header)(context, page, c"Lobby actions".as_ptr()) };
     let _ = unsafe {
         (api.add_action)(
             context,
-            page,
+            switch,
             c"Create a private lobby".as_ptr(),
             c"A 6-character code is made for your friends.".as_ptr(),
             create_private,
@@ -532,17 +544,17 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     let _ = unsafe {
         (api.add_action)(
             context,
-            page,
+            switch,
             c"Create a public lobby".as_ptr(),
             c"Listed for everyone, no code.".as_ptr(),
             create_public,
             core::ptr::null_mut(),
         )
     };
-    let _ = unsafe {
+    let code_entry = unsafe {
         (api.add_text_input)(
             context,
-            page,
+            switch,
             c"Join with a code".as_ptr(),
             c"Enter the code of a private lobby.".as_ptr(),
             c"6 letters or digits".as_ptr(),
@@ -551,26 +563,26 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
             core::ptr::null_mut(),
         )
     };
-    let _ = unsafe {
-        (api.add_action)(
-            context,
-            page,
-            c"Leave".as_ptr(),
-            c"Leave the lobby and stay out until switched on again.".as_ptr(),
-            leave,
-            core::ptr::null_mut(),
-        )
-    };
+    lobby::track_input(code_entry);
+    if switch == page {
+        let _ = unsafe {
+            (api.add_action)(
+                context,
+                page,
+                c"Leave".as_ptr(),
+                c"Leave the lobby and stay out until switched on again.".as_ptr(),
+                leave,
+                core::ptr::null_mut(),
+            )
+        };
+    }
 
-    // The public list is a page of its own behind a link: the lobby actions
-    // stay one press from the top, and the list can be as long as the nodes
-    // make it without pushing them down.
     let lobbies = unsafe { (api.menu_create)(context, c"Public lobbies".as_ptr()) };
     if lobbies != 0 {
         let _ = unsafe {
             (api.add_link)(
                 context,
-                page,
+                switch,
                 c"Public lobbies".as_ptr(),
                 c"Join a lobby someone listed.".as_ptr(),
                 lobbies,
@@ -644,8 +656,11 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kerosene_addon_shutdown() {
+    MENU_WAS_OPEN.store(false, Ordering::Relaxed);
+    lobby::shutdown();
     API.store(core::ptr::null_mut(), Ordering::SeqCst);
     if let Some(shared) = crate::game::shared() {
+        shared.edit_local(shared.panel().session, crate::share::lobby::Edit::Reset);
         shared.chat.cancel();
         shared.voice.foreground(false, Some(false));
     }
@@ -669,7 +684,7 @@ fn state_line() -> String {
         return if status.idle { "out of lobby" } else { "connecting..." }.into();
     }
     let place = if !status.code.is_empty() {
-        format!("lobby {}", status.code)
+        "private lobby".to_string()
     } else if !status.room.is_empty() {
         format!("public lobby {}", status.room)
     } else {

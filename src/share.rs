@@ -2,6 +2,8 @@
 //! the script fiber, read by the net thread) and the other players' (the other
 //! way round), plus what the HUD shows.
 
+pub(crate) mod lobby;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,6 +155,7 @@ pub struct Shared {
     remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
     peers: Mutex<HashMap<String, Peer>>,
     status: Mutex<Status>,
+    controls: Mutex<lobby::Controls>,
     /// Queued menu actions, taken by the net thread.
     commands: Mutex<Vec<Command>>,
     /// Bumped when the session must drop and dial again (a rename, a new
@@ -194,6 +197,7 @@ impl Shared {
             remotes: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
+            controls: Mutex::new(lobby::Controls::default()),
             commands: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
             rooms: Mutex::new(Rooms::default()),
@@ -422,6 +426,7 @@ impl Shared {
             s.name.clear();
             s.role.clear();
             s.ping_ms = 0;
+            self.clear_controls();
         });
         self.clear_peers();
         self.set_world(None);

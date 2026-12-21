@@ -334,7 +334,7 @@ fn session(
         }
     }
     match code {
-        Some(code) => Err(format!("no node knows lobby {code} ({failure})")),
+        Some(_) => Err(format!("no node knows lobby ({failure})")),
         None => Err(failure),
     }
 }
@@ -398,8 +398,7 @@ fn attach(
     let role = if entered.created { "host" } else { "client" };
     if !entered.code.is_empty() {
         (log)(&format!(
-            "multi: {role} of lobby {} ({} players)",
-            entered.code,
+            "multi: {role} of private lobby ({} players)",
             entered.roster.len()
         ));
     } else {
@@ -452,11 +451,11 @@ fn relay(
         s.code = code.to_string();
         s.room = room.to_string();
         s.node_id = node_id.to_string();
-        roster.publish(s);
+        roster.sync(shared, s);
         s.role = role.to_string();
         s.error.clear();
         s.note = if !code.is_empty() {
-            format!("Multi: lobby {code}")
+            "Multi: private lobby".into()
         } else if !room.is_empty() {
             "Multi: public lobby".to_string()
         } else {
@@ -1055,7 +1054,7 @@ mod tests {
             s.connected = true;
             s.role = "host".into();
             s.since = Some(Instant::now());
-            roster.publish(s);
+            roster.sync(&shared, s);
         });
         (shared, roster)
     }
@@ -1100,6 +1099,10 @@ mod tests {
         }
         assert!(s.peers().is_empty());
         assert_eq!(s.status().players, ["me", "Lou", "Lou"]);
+        let (status, roster) = s.lobby_snapshot();
+        assert_eq!(status.member_count(), roster.members.len() + 1);
+        assert_eq!(roster.events.len(), 3);
+        let other = roster.members[1].key;
         for id in ["a", "b"] {
             event(&s, &mut r, "data_relay", json!({"from":id,"data":{"t":"s","n":"Lou"}}));
         }
@@ -1108,6 +1111,8 @@ mod tests {
         }
         event(&s, &mut r, "data_relay", json!({"from":"a","data":{"t":"s","n":"late"}}));
         assert_eq!(s.status().players, ["me", "Lou"]);
+        assert_eq!(s.panel().members[0].key, other);
+        assert_eq!(s.panel().events.len(), 4);
         assert_eq!(s.peers().len(), 1);
         assert_eq!(s.peers()[0].0, "b");
         event(&s, &mut r, "player_left", json!({"player":{"player_uid":"b"}}));

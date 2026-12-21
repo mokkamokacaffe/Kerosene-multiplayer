@@ -32,12 +32,14 @@ and rebindable hotkeys. Continue at step 2 below.
    prefix's mods folder (`%LOCALAPPDATA%\victory\mods`).
 2. In game, open Kerosene's menu, then **Addons > Kerosene Multi >
    Multiplayer**: that is the mod's page. The mod ships **off** (`enabled=0`),
-   so nothing is dialed out until that switch is on.
-3. Create a **private lobby** from that page: it shows its 6-character code
-   (top of the screen, and `ViceHook.log`). Or create a **public** one, which
-   has no code and appears in everyone's lobby list.
-4. The others join it from the same page — `Join with a code`, or `Public
-   lobbies` for the listed ones.
+   so choose **On** or start a connection from **Lobby Management**.
+3. Open **Lobby Management > Create or Join** (or **Switch Lobby** when
+   connected). Choose **Create a private lobby**. Return to **Lobby
+   Management > Invite Code** to reveal or copy the six-character code.
+   Public lobbies are listed and have no code.
+4. Other players use **Join with a code** or **Public lobbies**. If you
+   are already in a room, repeat the same action within eight seconds
+   to switch. For a typed invite, choose **Confirm Code Join**.
 
 The player who created the lobby is the **host** and says so on the status line;
 the others are `client`s and copy its world. A lobby made by two players who both
@@ -68,7 +70,7 @@ With Kerosene 0.13.5 or later, open **Settings → HUD Widgets** to move,
 resize, fade or hide each Multi widget. The editor uses sample data so you
 can position everything before joining a lobby.
 
-- **Lobby** shows connection, code, count, role and server. Ctrl+H toggles
+- **Lobby** shows connection, count, role and server. Ctrl+H toggles
   it for this session. The Multiplayer page's **Status line** switch
   remembers the setting. Both that switch and the widget must be enabled.
 - **Players** appears while you hold the player list key (initially
@@ -90,19 +92,36 @@ Older versions retain the ViceHook overlay and F8 shortcut.
 ## The menu (Addons > Kerosene Multi)
 
 The mod is an **addon**: Kerosene's own menu carries it, under
-**Addons > Kerosene Multi > Multiplayer**. The public lobby list is one row
-further, on its own page. The **Chat** submenu holds text and voice settings.
+**Addons > Kerosene Multi > Multiplayer**. Open **Lobby Management** for
+room actions. **Chat** still holds your microphone and text settings.
 
-| Entry | What it does |
+- **Players** lists you and the members reported by the node. Select **You**
+  to change your display name. Select another player to mute incoming voice,
+  hide future chat or hide their character on your screen. Their vehicle,
+  collisions and gameplay stay active. Refresh the list if a full page has
+  changed while you had a player selected.
+- **Local Controls** applies the same filters to everyone else, including
+  new arrivals. Turning a group filter off restores individual choices.
+  Select **Reset Local Controls** twice to clear both levels. All filters
+  end when you disconnect.
+- **Session History** keeps the latest 25 membership events in memory.
+  **Lobby Details** shows the room, your role, occupancy, server and ping.
+  Hosting shares your world. Kick, ban and lobby closure are unavailable.
+- **Invite Code** is private by default. Closing the menu hides it again.
+  Only copy it if you want it on the Windows clipboard. The local
+  `Multi/status.ini` still contains the code for companion tools. Keep that
+  file private.
+
+| Entry || Entry | What it does |
 |---|---|
 | `On` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
 | `Status line` | Shows or hides the lobby status and remembers it. |
 | `Name` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
-| `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
+| `Create a private lobby` | A lobby with a six-character code under **Invite Code**. |
 | `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
 | `Join with a code` | Type a private lobby's 6 characters. |
 | `Public lobbies` | A page of its own: id, players, full or open, class. `Refresh` asks the nodes again, and the list keeps itself fresh while Kerosene's menu is open (the service publishes it with a 30 s ttl). Picking a row joins it on the node that hosts it. |
-| `Leave` | Leave the lobby and stay out until you pick another. |
+| `Leave Lobby` | Select twice within eight seconds to leave and stay out until you pick another lobby. |
 | `State`, `Players` | What the mod is doing, and who is in it, live. |
 
 Kerosene keeps the keyboard while its menu is up, so the game does not walk,
